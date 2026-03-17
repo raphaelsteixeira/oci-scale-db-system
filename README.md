@@ -106,7 +106,7 @@ This builds from `func.yaml`, pushes image to OCIR, and updates the function.
 ### 5. Invoke and test
 
 ```bash
-echo '{"db_system_ocid":"ocid1.autonomousdatabase.oc1.iad.anuwcljrhmwiikaactpaqu3jzf254t6pnj3fftvz7u3c5grwi4t6hga4wtkq","target_compute_units":4}' | fn invoke oci-scale-db-system oci-db-scaler
+echo '{"db_system_ocid":"ocid1.autonomousdatabase.oc1.iad.xyz","target_compute_units":4}' | fn invoke oci-scale-db-system oci-db-scaler
 
 ```
 
