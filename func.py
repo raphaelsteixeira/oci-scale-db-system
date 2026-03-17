@@ -1,0 +1,266 @@
+import io
+import json
+from typing import Any, Dict, Tuple
+
+import oci
+from fdk import response
+
+
+class PayloadError(Exception):
+    pass
+
+
+def _parse_json_payload(data: io.BytesIO) -> Dict[str, Any]:
+    try:
+        raw = data.getvalue().decode("utf-8") if data else "{}"
+        payload = json.loads(raw)
+    except Exception as exc:
+        raise PayloadError(f"Invalid JSON payload: {exc}") from exc
+
+    db_system_ocid = payload.get("db_system_ocid")
+    target_units = payload.get("target_compute_units")
+
+    if not db_system_ocid or not isinstance(db_system_ocid, str):
+        raise PayloadError("'db_system_ocid' is required and must be a string")
+
+    if target_units is None:
+        raise PayloadError("'target_compute_units' is required")
+
+    try:
+        target_units = float(target_units)
+    except Exception as exc:
+        raise PayloadError("'target_compute_units' must be a number") from exc
+
+    if target_units <= 0:
+        raise PayloadError("'target_compute_units' must be greater than zero")
+
+    return {
+        "db_system_ocid": db_system_ocid,
+        "target_compute_units": target_units,
+        "payload": payload,
+    }
+
+
+def _parse_ocid(ocid: str) -> Tuple[str, str]:
+    # Typical format: ocid1.<resourceType>.<realm>.<regionKey>....
+    parts = ocid.split(".")
+    if len(parts) < 5 or parts[0] != "ocid1":
+        raise PayloadError("Invalid OCID format")
+
+    resource_type = parts[1].lower()
+    region_token = parts[3].lower()
+    if not region_token:
+        raise PayloadError(
+            "Could not determine region from OCID (resource may be global or malformed)"
+        )
+
+    return resource_type, region_token
+
+
+def _resolve_region_identifier(region_token: str) -> str:
+    if "-" in region_token:
+        return region_token
+
+    # Try SDK region mappings if available.
+    for mapping_name in ["REGIONS_SHORT_NAMES", "REGION_KEY_NAME_MAPPING"]:
+        mapping = getattr(oci.regions, mapping_name, None)
+        if isinstance(mapping, dict):
+            lowered = {str(k).lower(): str(v).lower() for k, v in mapping.items()}
+
+            if region_token in lowered:
+                candidate = lowered[region_token]
+                if "-" in candidate:
+                    return candidate
+
+            # Some mappings are reversed in different SDK versions.
+            for key, value in lowered.items():
+                if region_token == value and "-" in key:
+                    return key
+
+    # Conservative fallback map for common region keys.
+    fallback = {
+        "iad": "us-ashburn-1",
+        "phx": "us-phoenix-1",
+        "sjc": "us-sanjose-1",
+        "chi": "us-chicago-1",
+        "lhr": "uk-london-1",
+        "fra": "eu-frankfurt-1",
+        "ams": "eu-amsterdam-1",
+        "mad": "eu-madrid-1",
+        "lin": "eu-milan-1",
+        "zrh": "eu-zurich-1",
+        "hyd": "ap-hyderabad-1",
+        "bom": "ap-mumbai-1",
+        "nrt": "ap-tokyo-1",
+        "kix": "ap-osaka-1",
+        "icn": "ap-seoul-1",
+        "syd": "ap-sydney-1",
+        "yul": "ca-montreal-1",
+        "yyz": "ca-toronto-1",
+        "scl": "sa-santiago-1",
+        "gru": "sa-saopaulo-1",
+        "jnb": "af-johannesburg-1",
+        "dxb": "me-dubai-1",
+    }
+    return fallback.get(region_token, region_token)
+
+
+def _resource_principal_signer():
+    return oci.auth.signers.get_resource_principals_signer()
+
+
+def _client_config(region: str) -> Dict[str, str]:
+    return {"region": region}
+
+
+def _work_request_id(response_obj: Any) -> str:
+    headers = getattr(response_obj, "headers", {}) or {}
+    return (
+        headers.get("opc-work-request-id")
+        or headers.get("opc-request-id")
+        or ""
+    )
+
+
+def _as_int_compute_units(target_units: float, resource_type: str) -> int:
+    if not float(target_units).is_integer():
+        raise PayloadError(
+            f"'{resource_type}' requires an integer compute value, got {target_units}"
+        )
+    return int(target_units)
+
+
+def _scale_database_family(resource_type: str, ocid: str, target_units: float, region: str):
+    signer = _resource_principal_signer()
+    database = oci.database.DatabaseClient(_client_config(region), signer=signer)
+
+    if resource_type == "dbsystem":
+        unit_count = _as_int_compute_units(target_units, resource_type)
+        details = oci.database.models.UpdateDbSystemDetails(
+            cpu_core_count=unit_count
+        )
+        return database.update_db_system(db_system_id=ocid, update_db_system_details=details)
+
+    if resource_type == "cloudvmcluster":
+        unit_count = _as_int_compute_units(target_units, resource_type)
+        details = oci.database.models.UpdateCloudVmClusterDetails(
+            cpu_core_count=unit_count
+        )
+        return database.update_cloud_vm_cluster(
+            cloud_vm_cluster_id=ocid, update_cloud_vm_cluster_details=details
+        )
+
+    if resource_type == "autonomousdatabase":
+        details = oci.database.models.UpdateAutonomousDatabaseDetails(
+            compute_count=target_units
+        )
+        return database.update_autonomous_database(
+            autonomous_database_id=ocid,
+            update_autonomous_database_details=details,
+        )
+
+    raise PayloadError(
+        f"Unsupported Database resource type '{resource_type}'. "
+        "Supported for Database family: dbsystem, cloudvmcluster, autonomousdatabase"
+    )
+
+
+def _scale_mysql_family(resource_type: str, ocid: str, target_units: float, region: str):
+    if resource_type != "mysqldbsystem":
+        raise PayloadError(f"Unsupported MySQL resource type '{resource_type}'")
+
+    signer = _resource_principal_signer()
+    mysql = oci.mysql.DbSystemClient(_client_config(region), signer=signer)
+
+    model = oci.mysql.models.UpdateDbSystemDetails
+    model_fields = set(getattr(model, "swagger_types", {}).keys())
+
+    if "cpu_core_count" not in model_fields:
+        raise PayloadError(
+            "The installed OCI SDK version does not expose 'cpu_core_count' for "
+            "MySQL DbSystem updates. Provide a shape-based strategy or upgrade SDK."
+        )
+
+    unit_count = _as_int_compute_units(target_units, resource_type)
+    details = model(cpu_core_count=unit_count)
+    return mysql.update_db_system(db_system_id=ocid, update_db_system_details=details)
+
+
+def _scale_resource(resource_type: str, ocid: str, target_units: float, region: str):
+    if resource_type in {"dbsystem", "cloudvmcluster", "autonomousdatabase"}:
+        return _scale_database_family(resource_type, ocid, target_units, region)
+
+    if resource_type == "mysqldbsystem":
+        return _scale_mysql_family(resource_type, ocid, target_units, region)
+
+    raise PayloadError(
+        f"Unsupported resource type '{resource_type}'. "
+        "Expected one of: dbsystem, cloudvmcluster, autonomousdatabase, mysqldbsystem"
+    )
+
+
+def handler(ctx, data: io.BytesIO = None):
+    try:
+        parsed = _parse_json_payload(data)
+        db_system_ocid = parsed["db_system_ocid"]
+        target_compute_units = parsed["target_compute_units"]
+
+        resource_type, region_token = _parse_ocid(db_system_ocid)
+        region_identifier = _resolve_region_identifier(region_token)
+
+        operation = _scale_resource(
+            resource_type=resource_type,
+            ocid=db_system_ocid,
+            target_units=target_compute_units,
+            region=region_identifier,
+        )
+
+        out = {
+            "status": "accepted",
+            "resource_type": resource_type,
+            "region_token": region_token,
+            "region_identifier": region_identifier,
+            "target_compute_units": target_compute_units,
+            "work_request_id": _work_request_id(operation),
+        }
+
+        return response.Response(
+            ctx,
+            response_data=json.dumps(out),
+            headers={"Content-Type": "application/json"},
+            status_code=202,
+        )
+
+    except PayloadError as exc:
+        return response.Response(
+            ctx,
+            response_data=json.dumps({"status": "error", "message": str(exc)}),
+            headers={"Content-Type": "application/json"},
+            status_code=400,
+        )
+
+    except oci.exceptions.ServiceError as exc:
+        body = {
+            "status": "error",
+            "message": "OCI service error",
+            "service": exc.service_code,
+            "code": exc.code,
+            "opc_request_id": exc.opc_request_id,
+            "details": exc.message,
+        }
+        return response.Response(
+            ctx,
+            response_data=json.dumps(body),
+            headers={"Content-Type": "application/json"},
+            status_code=exc.status,
+        )
+
+    except Exception as exc:
+        return response.Response(
+            ctx,
+            response_data=json.dumps(
+                {"status": "error", "message": f"Unhandled error: {exc}"}
+            ),
+            headers={"Content-Type": "application/json"},
+            status_code=500,
+        )
