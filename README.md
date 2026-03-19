@@ -40,6 +40,7 @@ The function extracts the region token from the OCID (for example `iad`) and con
 - Fn Project CLI installed (`fn version`)
 - Docker running locally (required by `fn deploy`)
 - Access to an OCI tenancy with Functions service enabled
+- OCI Python SDK version resolved from `requirements.txt` during build. This project now requires `oci>=2.166.0`.
 
 ### OCI resources
 

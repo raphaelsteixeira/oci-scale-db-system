@@ -206,6 +206,32 @@ def _resolve_mysql_shape_name(mysql: Any, db_system: Any, target_units: int) -> 
     return getattr(matching_shapes[0], "name", "")
 
 
+def _build_mysql_update_details(model: Any, target_units: int, shape_name: str) -> Any:
+    errors = []
+
+    try:
+        return model(cpu_core_count=target_units)
+    except (AttributeError, TypeError, ValueError) as exc:
+        errors.append(f"cpu_core_count: {exc}")
+
+    try:
+        return model(shape_name=shape_name)
+    except (AttributeError, TypeError, ValueError) as exc:
+        errors.append(f"shape_name: {exc}")
+
+    try:
+        details = model()
+        setattr(details, "shape_name", shape_name)
+        return details
+    except (AttributeError, TypeError, ValueError) as exc:
+        errors.append(f"shape_name setattr: {exc}")
+
+    raise PayloadError(
+        "Installed OCI SDK rejected both MySQL update strategies "
+        f"(cpu_core_count and shape_name). Details: {'; '.join(errors)}"
+    )
+
+
 def _scale_database_family(resource_type: str, ocid: str, target_units: float, region: str):
     signer = _resource_principal_signer()
     database = oci.database.DatabaseClient(_client_config(region), signer=signer)
@@ -250,21 +276,9 @@ def _scale_mysql_family(resource_type: str, ocid: str, target_units: float, regi
     unit_count = _as_int_compute_units(target_units, resource_type)
 
     model = oci.mysql.models.UpdateDbSystemDetails
-    model_fields = set(getattr(model, "swagger_types", {}).keys())
-
-    if "cpu_core_count" in model_fields:
-        details = model(cpu_core_count=unit_count)
-        return mysql.update_db_system(db_system_id=ocid, update_db_system_details=details)
-
-    if "shape_name" not in model_fields:
-        raise PayloadError(
-            "Installed OCI SDK does not expose either 'cpu_core_count' or "
-            "'shape_name' for MySQL DbSystem updates"
-        )
-
     db_system = mysql.get_db_system(db_system_id=ocid).data
     shape_name = _resolve_mysql_shape_name(mysql, db_system, unit_count)
-    details = model(shape_name=shape_name)
+    details = _build_mysql_update_details(model, unit_count, shape_name)
     return mysql.update_db_system(db_system_id=ocid, update_db_system_details=details)
 
 
