@@ -29,7 +29,8 @@ The function extracts the region token from the OCID (for example `iad`) and con
 
 - `dbsystem` and `cloudvmcluster` use integer `cpu_core_count`.
 - `autonomousdatabase` uses `compute_count` (supports fractional values where applicable).
-- `mysqldbsystem` attempts `cpu_core_count` if available in your OCI SDK version.
+- `mysqldbsystem` uses integer compute values. If the OCI SDK supports direct `cpu_core_count` updates, the function uses that. Otherwise it resolves a matching MySQL `shape_name` for the requested OCPU count and updates the DB System with that shape.
+- For MySQL, the requested compute value must match an available shape in the DB System's compartment and availability domain.
 
 ## Requirements
 

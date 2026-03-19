@@ -130,6 +130,82 @@ def _as_int_compute_units(target_units: float, resource_type: str) -> int:
     return int(target_units)
 
 
+def _first_non_empty_attr(obj: Any, *names: str) -> Any:
+    for name in names:
+        value = getattr(obj, name, None)
+        if value not in (None, "", []):
+            return value
+    return None
+
+
+def _mysql_client(region: str, signer: Any):
+    client_cls = getattr(oci.mysql, "DbSystemClient", None)
+    if client_cls is None:
+        client_cls = getattr(oci.mysql, "MysqlaasClient", None)
+    if client_cls is None:
+        raise PayloadError("Installed OCI SDK does not expose a MySQL client")
+    return client_cls(_client_config(region), signer=signer)
+
+
+def _mysql_shape_family(shape_name: str) -> str:
+    if not shape_name:
+        return ""
+    parts = shape_name.split(".")
+    return ".".join(parts[:-1]) if len(parts) > 1 else shape_name
+
+
+def _resolve_mysql_shape_name(mysql: Any, db_system: Any, target_units: int) -> str:
+    compartment_id = _first_non_empty_attr(db_system, "compartment_id")
+    availability_domain = _first_non_empty_attr(db_system, "availability_domain")
+    current_shape_name = _first_non_empty_attr(db_system, "shape_name")
+
+    if not compartment_id:
+        raise PayloadError("Could not determine MySQL DB System compartment for shape lookup")
+
+    list_shapes = getattr(mysql, "list_shapes", None)
+    if list_shapes is None:
+        raise PayloadError("Installed OCI SDK does not expose mysql.list_shapes()")
+
+    kwargs = {
+        "compartment_id": compartment_id,
+        "is_supported_for": ["DBSYSTEM"],
+    }
+    if availability_domain:
+        kwargs["availability_domain"] = availability_domain
+
+    shapes = list_shapes(**kwargs).data
+    matching_shapes = [
+        shape for shape in shapes
+        if getattr(shape, "cpu_core_count", None) == target_units
+    ]
+
+    if not matching_shapes:
+        available_units = sorted(
+            {
+                int(shape.cpu_core_count)
+                for shape in shapes
+                if getattr(shape, "cpu_core_count", None) is not None
+            }
+        )
+        raise PayloadError(
+            "No MySQL DB System shape matches the requested compute value "
+            f"{target_units}. Available OCPU values in this AD: {available_units}"
+        )
+
+    if current_shape_name:
+        for shape in matching_shapes:
+            if getattr(shape, "name", None) == current_shape_name:
+                return shape.name
+
+        current_family = _mysql_shape_family(current_shape_name)
+        for shape in matching_shapes:
+            candidate_name = getattr(shape, "name", "")
+            if _mysql_shape_family(candidate_name) == current_family:
+                return candidate_name
+
+    return getattr(matching_shapes[0], "name", "")
+
+
 def _scale_database_family(resource_type: str, ocid: str, target_units: float, region: str):
     signer = _resource_principal_signer()
     database = oci.database.DatabaseClient(_client_config(region), signer=signer)
@@ -170,19 +246,25 @@ def _scale_mysql_family(resource_type: str, ocid: str, target_units: float, regi
         raise PayloadError(f"Unsupported MySQL resource type '{resource_type}'")
 
     signer = _resource_principal_signer()
-    mysql = oci.mysql.DbSystemClient(_client_config(region), signer=signer)
+    mysql = _mysql_client(region, signer)
+    unit_count = _as_int_compute_units(target_units, resource_type)
 
     model = oci.mysql.models.UpdateDbSystemDetails
     model_fields = set(getattr(model, "swagger_types", {}).keys())
 
-    if "cpu_core_count" not in model_fields:
+    if "cpu_core_count" in model_fields:
+        details = model(cpu_core_count=unit_count)
+        return mysql.update_db_system(db_system_id=ocid, update_db_system_details=details)
+
+    if "shape_name" not in model_fields:
         raise PayloadError(
-            "The installed OCI SDK version does not expose 'cpu_core_count' for "
-            "MySQL DbSystem updates. Provide a shape-based strategy or upgrade SDK."
+            "Installed OCI SDK does not expose either 'cpu_core_count' or "
+            "'shape_name' for MySQL DbSystem updates"
         )
 
-    unit_count = _as_int_compute_units(target_units, resource_type)
-    details = model(cpu_core_count=unit_count)
+    db_system = mysql.get_db_system(db_system_id=ocid).data
+    shape_name = _resolve_mysql_shape_name(mysql, db_system, unit_count)
+    details = model(shape_name=shape_name)
     return mysql.update_db_system(db_system_id=ocid, update_db_system_details=details)
 
 
