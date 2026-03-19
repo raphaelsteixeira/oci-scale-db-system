@@ -31,6 +31,8 @@ The function extracts the region token from the OCID (for example `iad`) and con
 - `autonomousdatabase` uses `compute_count` (supports fractional values where applicable).
 - `mysqldbsystem` uses integer compute values. If the OCI SDK supports direct `cpu_core_count` updates, the function uses that. Otherwise it resolves a matching MySQL `shape_name` for the requested OCPU count and updates the DB System with that shape.
 - For MySQL, the requested compute value must match an available shape in the DB System's compartment and availability domain.
+- For MySQL shape changes, the function also resolves and sends a compatible `configuration_id`, because OCI requires both `shape_name` and `configuration_id` in the update request.
+- For MySQL High Availability DB Systems, the function selects an HA-compatible configuration for the target shape. OCI default HA configurations use an `HA` suffix in the configuration name.
 
 ## Requirements
 

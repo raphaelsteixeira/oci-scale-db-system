@@ -138,12 +138,17 @@ def _first_non_empty_attr(obj: Any, *names: str) -> Any:
     return None
 
 
-def _mysql_client(region: str, signer: Any):
+def _mysql_db_system_client(region: str, signer: Any):
     client_cls = getattr(oci.mysql, "DbSystemClient", None)
     if client_cls is None:
-        client_cls = getattr(oci.mysql, "MysqlaasClient", None)
+        raise PayloadError("Installed OCI SDK does not expose oci.mysql.DbSystemClient")
+    return client_cls(_client_config(region), signer=signer)
+
+
+def _mysql_mysqlaas_client(region: str, signer: Any):
+    client_cls = getattr(oci.mysql, "MysqlaasClient", None)
     if client_cls is None:
-        raise PayloadError("Installed OCI SDK does not expose a MySQL client")
+        raise PayloadError("Installed OCI SDK does not expose oci.mysql.MysqlaasClient")
     return client_cls(_client_config(region), signer=signer)
 
 
@@ -154,7 +159,30 @@ def _mysql_shape_family(shape_name: str) -> str:
     return ".".join(parts[:-1]) if len(parts) > 1 else shape_name
 
 
-def _resolve_mysql_shape_name(mysql: Any, db_system: Any, target_units: int) -> str:
+def _configuration_shape_name(configuration: Any) -> Any:
+    return _first_non_empty_attr(configuration, "shape_name")
+
+
+def _configuration_type(configuration: Any) -> str:
+    value = _first_non_empty_attr(configuration, "type", "configuration_type")
+    return str(value).upper() if value is not None else ""
+
+
+def _configuration_display_name(configuration: Any) -> str:
+    value = _first_non_empty_attr(configuration, "display_name")
+    return str(value) if value is not None else ""
+
+
+def _is_mysql_db_system_ha(db_system: Any) -> bool:
+    value = _first_non_empty_attr(db_system, "is_highly_available")
+    return bool(value)
+
+
+def _is_ha_configuration(configuration: Any) -> bool:
+    return _configuration_display_name(configuration).upper().endswith("HA")
+
+
+def _resolve_mysql_shape_name(mysql_shape_client: Any, db_system: Any, target_units: int):
     compartment_id = _first_non_empty_attr(db_system, "compartment_id")
     availability_domain = _first_non_empty_attr(db_system, "availability_domain")
     current_shape_name = _first_non_empty_attr(db_system, "shape_name")
@@ -162,7 +190,7 @@ def _resolve_mysql_shape_name(mysql: Any, db_system: Any, target_units: int) -> 
     if not compartment_id:
         raise PayloadError("Could not determine MySQL DB System compartment for shape lookup")
 
-    list_shapes = getattr(mysql, "list_shapes", None)
+    list_shapes = getattr(mysql_shape_client, "list_shapes", None)
     if list_shapes is None:
         raise PayloadError("Installed OCI SDK does not expose mysql.list_shapes()")
 
@@ -192,43 +220,126 @@ def _resolve_mysql_shape_name(mysql: Any, db_system: Any, target_units: int) -> 
             f"{target_units}. Available OCPU values in this AD: {available_units}"
         )
 
+    current_shape_cpu_count = None
+    if current_shape_name:
+        for shape in shapes:
+            if getattr(shape, "name", None) == current_shape_name:
+                current_shape_cpu_count = getattr(shape, "cpu_core_count", None)
+                break
+
     if current_shape_name:
         for shape in matching_shapes:
             if getattr(shape, "name", None) == current_shape_name:
-                return shape.name
+                return shape.name, current_shape_name, current_shape_cpu_count
 
         current_family = _mysql_shape_family(current_shape_name)
         for shape in matching_shapes:
             candidate_name = getattr(shape, "name", "")
             if _mysql_shape_family(candidate_name) == current_family:
-                return candidate_name
+                return candidate_name, current_shape_name, current_shape_cpu_count
 
-    return getattr(matching_shapes[0], "name", "")
+    return getattr(matching_shapes[0], "name", ""), current_shape_name, current_shape_cpu_count
 
 
-def _build_mysql_update_details(model: Any, target_units: int, shape_name: str) -> Any:
+def _resolve_mysql_configuration_id(
+    mysql_shape_client: Any, db_system: Any, target_shape_name: str
+) -> str:
+    compartment_id = _first_non_empty_attr(db_system, "compartment_id")
+    current_configuration_id = _first_non_empty_attr(db_system, "configuration_id")
+    requires_ha_configuration = _is_mysql_db_system_ha(db_system)
+    list_configurations = getattr(mysql_shape_client, "list_configurations", None)
+
+    if not compartment_id:
+        raise PayloadError("Could not determine MySQL DB System compartment for configuration lookup")
+    if list_configurations is None:
+        raise PayloadError("Installed OCI SDK does not expose mysql.list_configurations()")
+
+    get_configuration = getattr(mysql_shape_client, "get_configuration", None)
+    if current_configuration_id and get_configuration is not None:
+        try:
+            current_configuration = get_configuration(current_configuration_id).data
+            if (
+                _configuration_shape_name(current_configuration) == target_shape_name
+                and _is_ha_configuration(current_configuration) == requires_ha_configuration
+            ):
+                return current_configuration_id
+        except oci.exceptions.ServiceError:
+            pass
+
+    configurations = list_configurations(
+        compartment_id=compartment_id,
+        shape_name=target_shape_name,
+        type=["DEFAULT", "CUSTOM"],
+        lifecycle_state="ACTIVE",
+    ).data
+
+    default_matching_configurations = [
+        configuration
+        for configuration in configurations
+        if _configuration_type(configuration) == "DEFAULT"
+        and _is_ha_configuration(configuration) == requires_ha_configuration
+    ]
+
+    if default_matching_configurations:
+        configuration_id = _first_non_empty_attr(
+            default_matching_configurations[0], "id", "configuration_id"
+        )
+        if configuration_id:
+            return configuration_id
+
+    for configuration in configurations:
+        if (
+            _configuration_shape_name(configuration) == target_shape_name
+            and _is_ha_configuration(configuration) == requires_ha_configuration
+        ):
+            configuration_id = _first_non_empty_attr(configuration, "id", "configuration_id")
+            if configuration_id:
+                return configuration_id
+
+    available_names = sorted(
+        {
+            _configuration_display_name(configuration)
+            for configuration in configurations
+            if _configuration_display_name(configuration)
+        }
+    )
+    raise PayloadError(
+        "Could not resolve a compatible MySQL configuration for target shape "
+        f"'{target_shape_name}' with HA={requires_ha_configuration}. "
+        f"Available configurations: {available_names}"
+    )
+
+
+def _build_mysql_update_details(model: Any, shape_name: str, configuration_id: str) -> Any:
     errors = []
 
     try:
-        return model(cpu_core_count=target_units)
+        details = model(shape_name=shape_name, configuration_id=configuration_id)
+        if (
+            getattr(details, "shape_name", None) == shape_name
+            and getattr(details, "configuration_id", None) == configuration_id
+        ):
+            return details
+        errors.append("constructor did not persist shape_name/configuration_id")
     except (AttributeError, TypeError, ValueError) as exc:
-        errors.append(f"cpu_core_count: {exc}")
-
-    try:
-        return model(shape_name=shape_name)
-    except (AttributeError, TypeError, ValueError) as exc:
-        errors.append(f"shape_name: {exc}")
+        errors.append(f"constructor: {exc}")
 
     try:
         details = model()
         setattr(details, "shape_name", shape_name)
-        return details
+        setattr(details, "configuration_id", configuration_id)
+        if (
+            getattr(details, "shape_name", None) == shape_name
+            and getattr(details, "configuration_id", None) == configuration_id
+        ):
+            return details
+        errors.append("setattr did not persist shape_name/configuration_id")
     except (AttributeError, TypeError, ValueError) as exc:
-        errors.append(f"shape_name setattr: {exc}")
+        errors.append(f"setattr: {exc}")
 
     raise PayloadError(
-        "Installed OCI SDK rejected both MySQL update strategies "
-        f"(cpu_core_count and shape_name). Details: {'; '.join(errors)}"
+        "Installed OCI SDK rejected the MySQL shape update strategy. "
+        f"Details: {'; '.join(errors)}"
     )
 
 
@@ -241,24 +352,33 @@ def _scale_database_family(resource_type: str, ocid: str, target_units: float, r
         details = oci.database.models.UpdateDbSystemDetails(
             cpu_core_count=unit_count
         )
-        return database.update_db_system(db_system_id=ocid, update_db_system_details=details)
+        return (
+            database.update_db_system(db_system_id=ocid, update_db_system_details=details),
+            {},
+        )
 
     if resource_type == "cloudvmcluster":
         unit_count = _as_int_compute_units(target_units, resource_type)
         details = oci.database.models.UpdateCloudVmClusterDetails(
             cpu_core_count=unit_count
         )
-        return database.update_cloud_vm_cluster(
-            cloud_vm_cluster_id=ocid, update_cloud_vm_cluster_details=details
+        return (
+            database.update_cloud_vm_cluster(
+                cloud_vm_cluster_id=ocid, update_cloud_vm_cluster_details=details
+            ),
+            {},
         )
 
     if resource_type == "autonomousdatabase":
         details = oci.database.models.UpdateAutonomousDatabaseDetails(
             compute_count=target_units
         )
-        return database.update_autonomous_database(
-            autonomous_database_id=ocid,
-            update_autonomous_database_details=details,
+        return (
+            database.update_autonomous_database(
+                autonomous_database_id=ocid,
+                update_autonomous_database_details=details,
+            ),
+            {},
         )
 
     raise PayloadError(
@@ -272,14 +392,37 @@ def _scale_mysql_family(resource_type: str, ocid: str, target_units: float, regi
         raise PayloadError(f"Unsupported MySQL resource type '{resource_type}'")
 
     signer = _resource_principal_signer()
-    mysql = _mysql_client(region, signer)
+    mysql = _mysql_db_system_client(region, signer)
+    mysql_shape_client = _mysql_mysqlaas_client(region, signer)
     unit_count = _as_int_compute_units(target_units, resource_type)
 
     model = oci.mysql.models.UpdateDbSystemDetails
     db_system = mysql.get_db_system(db_system_id=ocid).data
-    shape_name = _resolve_mysql_shape_name(mysql, db_system, unit_count)
-    details = _build_mysql_update_details(model, unit_count, shape_name)
-    return mysql.update_db_system(db_system_id=ocid, update_db_system_details=details)
+    shape_name, current_shape_name, current_shape_cpu_count = _resolve_mysql_shape_name(
+        mysql_shape_client, db_system, unit_count
+    )
+    if current_shape_name and shape_name == current_shape_name:
+        current_units_text = (
+            f" ({int(current_shape_cpu_count)} OCPU)"
+            if current_shape_cpu_count is not None
+            else ""
+        )
+        raise PayloadError(
+            "Requested MySQL compute resolves to the current shape "
+            f"'{current_shape_name}'{current_units_text}; no resize is needed"
+        )
+    configuration_id = _resolve_mysql_configuration_id(
+        mysql_shape_client, db_system, shape_name
+    )
+    details = _build_mysql_update_details(model, shape_name, configuration_id)
+    return (
+        mysql.update_db_system(db_system_id=ocid, update_db_system_details=details),
+        {
+            "current_shape_name": current_shape_name,
+            "target_shape_name": shape_name,
+            "target_configuration_id": configuration_id,
+        },
+    )
 
 
 def _scale_resource(resource_type: str, ocid: str, target_units: float, region: str):
@@ -304,7 +447,7 @@ def handler(ctx, data: io.BytesIO = None):
         resource_type, region_token = _parse_ocid(db_system_ocid)
         region_identifier = _resolve_region_identifier(region_token)
 
-        operation = _scale_resource(
+        operation, metadata = _scale_resource(
             resource_type=resource_type,
             ocid=db_system_ocid,
             target_units=target_compute_units,
@@ -319,6 +462,7 @@ def handler(ctx, data: io.BytesIO = None):
             "target_compute_units": target_compute_units,
             "work_request_id": _work_request_id(operation),
         }
+        out.update(metadata)
 
         return response.Response(
             ctx,
@@ -339,16 +483,16 @@ def handler(ctx, data: io.BytesIO = None):
         body = {
             "status": "error",
             "message": "OCI service error",
-            "service": exc.service_code,
-            "code": exc.code,
-            "opc_request_id": exc.opc_request_id,
-            "details": exc.message,
+            "service": getattr(exc, "service_code", getattr(exc, "target_service", "")),
+            "code": getattr(exc, "code", ""),
+            "opc_request_id": getattr(exc, "opc_request_id", ""),
+            "details": getattr(exc, "message", str(exc)),
         }
         return response.Response(
             ctx,
             response_data=json.dumps(body),
             headers={"Content-Type": "application/json"},
-            status_code=exc.status,
+            status_code=getattr(exc, "status", 500),
         )
 
     except Exception as exc:
